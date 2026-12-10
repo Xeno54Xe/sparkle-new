@@ -9,7 +9,7 @@ if os.environ.get("VERCEL"):
     os.environ.setdefault("SPARKLE_PRECOMPUTE", "0")
     os.environ.setdefault("XDG_CACHE_HOME", "/tmp/.cache")
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -21,6 +21,7 @@ from stocks import TICKERS as HEATMAP_TICKERS, NAMES as HEATMAP_NAMES, SECTORS a
 from stocks import STOCKS, find_stock
 import stock_news
 import portfolio_analytics
+import research
 import ask_knowledge
 from precompute import Precomputer
 from concurrent.futures import ThreadPoolExecutor
@@ -64,6 +65,77 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# ═══ CDN CACHING ═══
+# On Vercel every cold instance starts with empty in-memory caches, so a heavy
+# page (heatmap, screener, portfolio) used to be rebuilt from Yahoo on most
+# requests (8-12 s). Vercel's edge honours s-maxage, so successful GET answers
+# are cached there and refreshed in the background (stale-while-revalidate).
+# A new deployment starts with an empty edge cache, so report files that ship
+# with the deploy can be cached for longer. On a plain server these headers do
+# nothing harmful. First matching prefix wins; 0 means do not cache.
+CACHE_RULES = (
+    ("/precompute/", 0, 0),
+    ("/market/", 60, 600),
+    ("/news/stock/", 900, 3600),
+    ("/news", 300, 1800),
+    ("/portfolio/", 1800, 86400),
+    ("/research/", 6 * 3600, 86400),
+    ("/price/", 60, 300),
+    ("/history/", 60, 600),
+    ("/full/", 60, 600),
+    ("/technical/", 60, 600),
+    ("/signal/", 60, 600),
+    ("/stock-complete/", 60, 600),
+    ("/ask/snapshot/", 60, 600),
+    ("/stock-info/", 3600, 86400),
+    ("/financials/", 3600, 86400),
+    ("/estimates/", 3600, 86400),
+    ("/reports/", 300, 3600),  # "new" badges depend on today's date
+    ("/fundamental/", 3600, 86400),
+    ("/sparkle/", 3600, 86400),
+    ("/metrics/", 3600, 86400),
+    ("/all-metrics", 3600, 86400),
+    ("/companies", 3600, 86400),
+    ("/ask/", 3600, 86400),
+    ("/data/", 3600, 86400),
+)
+
+
+def cache_header(path: str) -> Optional[str]:
+    for prefix, max_age, swr in CACHE_RULES:
+        if path.startswith(prefix):
+            return f"public, max-age=0, s-maxage={max_age}, stale-while-revalidate={swr}" if max_age else None
+    return None
+
+
+@app.middleware("http")
+async def cdn_cache_headers(request: Request, call_next):
+    response = await call_next(request)
+    # Errors (4xx/5xx) are never cached, and endpoints mark a fallback answer "no-store" themselves.
+    if request.method != "GET" or response.status_code != 200 or "cache-control" in response.headers:
+        return response
+    header = cache_header(request.url.path)
+    if not header:
+        return response
+    if response.headers.get("content-type", "").startswith("application/json"):
+        # Several endpoints answer {"error": ...} with status 200; those must not be cached.
+        body = b"".join([chunk async for chunk in response.body_iterator])
+        if len(body) < 4096 and _is_error_body(body):
+            header = "no-store"
+        response = Response(content=body, status_code=response.status_code,
+                            headers=dict(response.headers), media_type=response.media_type)
+    response.headers["Cache-Control"] = header
+    return response
+
+
+def _is_error_body(body: bytes) -> bool:
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(data, dict) and bool(data.get("error"))
+
 
 @app.exception_handler(NoDataError)
 async def no_data_handler(_request: Request, exc: NoDataError):
@@ -389,6 +461,14 @@ precomputer.register("most_active", compute_most_active, _has("stocks"), open_ev
 precomputer.register("screener", compute_screener, _has("stocks"), open_every=300, closed_every=1800)
 
 
+def serve_job(name: str, response: Response):
+    """precomputer.serve, but a result that is not good (an error, nothing built yet) is never CDN-cached."""
+    result, age = precomputer.serve(name)
+    if not precomputer.jobs[name].is_good(result):
+        response.headers["Cache-Control"] = "no-store"
+    return result, age
+
+
 # ═══ PORTFOLIO ANALYTICS ═══
 # Real factor scores, betas, alphas, daily returns and cointegrated pairs for
 # the Portfolio page (see portfolio_analytics.py). Prices move slowly enough
@@ -419,8 +499,8 @@ precomputer.register("portfolio", compute_portfolio_analytics, _has("stocks"), o
 
 
 @app.get("/portfolio/analytics")
-def get_portfolio_analytics():
-    return precomputer.serve("portfolio")[0]
+def get_portfolio_analytics(response: Response):
+    return serve_job("portfolio", response)[0]
 
 
 # Report scores that say something about future value, rather than about the
@@ -434,7 +514,7 @@ VIEW_SOURCES = (
 
 
 @app.get("/portfolio/views")
-def get_portfolio_views():
+def get_portfolio_views(response: Response):
     """One Sparkle conviction score (0-100, 50 = neutral) per stock, for Black-Litterman views."""
     views = {}
     for symbol in HEATMAP_TICKERS:
@@ -448,27 +528,92 @@ def get_portfolio_views():
         if parts:
             views[symbol] = {"score": round(sum(p["score"] for p in parts) / len(parts), 1),
                              "sources": parts, "coverage": round(len(parts) / len(VIEW_SOURCES), 2)}
-    return {"views": views, "neutral": 50, "sources": [s[2] for s in VIEW_SOURCES]}
+    cal, _ = serve_job("calibration", response)  # no calibration yet: don't cache, so it fills in
+    calibrated = (cal or {}).get("views") or {}
+    for symbol, v in views.items():
+        if symbol in calibrated:
+            v["calibrated"] = calibrated[symbol]
+    return {"views": views, "neutral": 50, "sources": [s[2] for s in VIEW_SOURCES],
+            "calibration": {k: cal.get(k) for k in ("as_of", "horizon_days", "sources", "summary")} if cal and not cal.get("error") else None}
+
+
+# ---------- Research: do Sparkle's document scores predict returns? (see research.py) ----------
+
+def _research_inputs():
+    tickers = list(HEATMAP_TICKERS.values()) + [portfolio_analytics.BENCHMARK]
+    raw = yf_download_cached(tickers, "3y", ttl=6 * 3600)
+    if raw is None or raw.empty or not isinstance(raw.columns, pd.MultiIndex):
+        raise RuntimeError("No price history from Yahoo Finance")
+    closes = raw["Close"].dropna(how="all").rename(columns={t: s for s, t in HEATMAP_TICKERS.items()}).ffill()
+    events = research.build_events(knowledge.load().docs, knowledge.folder_to_symbol)
+    return closes, research.add_forward_returns(events, closes, portfolio_analytics.BENCHMARK)
+
+
+def compute_calibration():
+    try:
+        closes, events = _research_inputs()
+        as_of = closes.index[-1]
+        cal = research.calibrate(events, as_of)
+        return clean_nans({
+            "as_of": as_of.strftime("%Y-%m-%d"),
+            "horizon_days": research.HORIZON,
+            "summary": research.event_summary(events),
+            "sources": list(cal.values()),
+            "views": research.calibrated_views(events, cal, as_of + pd.Timedelta(days=1)),
+        })
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def compute_research():
+    try:
+        closes, events = _research_inputs()
+        analytics, _ = precomputer.serve("portfolio")
+        caps = {s: v.get("market_cap") for s, v in ((analytics or {}).get("stocks") or {}).items()}
+        bt = research.run_backtest(closes, portfolio_analytics.BENCHMARK, caps, events)
+        cal = research.calibrate(events, closes.index[-1])
+        # How the calibration looked at each rebalance: evidence accumulating over time.
+        history = []
+        for entry in bt["log"]:
+            c = research.calibrate(events, pd.Timestamp(entry["date"]))
+            history.append({"date": entry["date"], "views_used": entry["views_used"],
+                            "ic": {k: v["used_ic"] for k, v in c.items()}})
+        bt["calibration"] = {"as_of": closes.index[-1].strftime("%Y-%m-%d"), "horizon_days": research.HORIZON,
+                             "summary": research.event_summary(events), "sources": list(cal.values()),
+                             "history": history}
+        bt["timestamp"] = datetime.now().isoformat()
+        return clean_nans(bt)
+    except Exception as e:
+        return {"error": str(e)}
+
+
+precomputer.register("calibration", compute_calibration, _has("sources"), open_every=6 * 3600, closed_every=12 * 3600)
+precomputer.register("research", compute_research, _has("strategies"), open_every=6 * 3600, closed_every=12 * 3600)
+
+
+@app.get("/research/backtest")
+def get_research_backtest(response: Response):
+    return serve_job("research", response)[0]
 
 
 @app.get("/market/heatmap")
-def get_market_heatmap():
-    return precomputer.serve("heatmap")[0]
+def get_market_heatmap(response: Response):
+    return serve_job("heatmap", response)[0]
 
 
 @app.get("/market/indices")
-def get_market_indices():
-    return precomputer.serve("indices")[0]
+def get_market_indices(response: Response):
+    return serve_job("indices", response)[0]
 
 
 @app.get("/market/most-active")
-def get_most_active():
-    return precomputer.serve("most_active")[0]
+def get_most_active(response: Response):
+    return serve_job("most_active", response)[0]
 
 
 @app.get("/market/screener")
-def get_screener():
-    result, age = precomputer.serve("screener")
+def get_screener(response: Response):
+    result, age = serve_job("screener", response)
     if age is None:
         return result
     return {**result, "cached": True, "cache_age_s": int(age)}
@@ -988,8 +1133,8 @@ precomputer.register("news", compute_news, _has("articles"), open_every=300, clo
 
 
 @app.get("/news")
-def get_news():
-    return precomputer.serve("news")[0]
+def get_news(response: Response):
+    return serve_job("news", response)[0]
 
 
 # ═══ STOCK NEWS ═══

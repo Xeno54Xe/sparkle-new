@@ -5,7 +5,7 @@ import Link from "next/link"
 import { usePathname } from "next/navigation"
 import {
   LayoutDashboard, Star, FileText, Settings, PanelLeftClose, PanelLeftOpen, X, LogOut,
-  LayoutGrid, GitCompare, SlidersHorizontal, BriefcaseBusiness, List, Sparkles,
+  LayoutGrid, GitCompare, SlidersHorizontal, BriefcaseBusiness, List, Sparkles, FlaskConical,
 } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { createClient } from "@/lib/supabase/client"
@@ -20,6 +20,7 @@ const navGroups = [
       { icon: LayoutDashboard, label: "Dashboard", href: "/dashboard" },
       { icon: Sparkles, label: "Ask Sparkle", href: "/ask" },
       { icon: BriefcaseBusiness, label: "Portfolio", href: "/portfolio" },
+      { icon: FlaskConical, label: "Backtest", href: "/backtest" },
       { icon: Star, label: "Watchlist", href: "/watchlist" },
     ],
   },

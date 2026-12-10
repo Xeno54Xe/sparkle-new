@@ -363,12 +363,18 @@ async function fetchFromBackend(request: NextRequest, pathname: string) {
       signal: controller.signal,
       headers: { accept: request.headers.get("accept") || "application/json" },
     })
-    if (!response.ok) return null
+    // Only an unreachable or failing backend (5xx) gets the bundled demo data.
+    // A 4xx is a real answer ("no such stock", "no report for that period") and
+    // is passed on; replacing it with demo data showed another stock's numbers.
+    if (response.status >= 500) return null
 
     const headers = new Headers()
     const contentType = response.headers.get("content-type")
     if (contentType) headers.set("content-type", contentType)
-    headers.set("cache-control", "no-store")
+    // Keep the backend's CDN caching (s-maxage + stale-while-revalidate) so this
+    // site's edge can answer repeat requests without calling the backend.
+    const cacheControl = response.headers.get("cache-control")
+    headers.set("cache-control", response.ok && cacheControl?.includes("s-maxage") ? cacheControl : "no-store")
     headers.set("x-sparkle-data-source", "backend")
 
     return new NextResponse(await response.arrayBuffer(), {

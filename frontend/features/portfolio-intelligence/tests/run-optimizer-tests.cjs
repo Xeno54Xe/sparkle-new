@@ -94,3 +94,19 @@ test("rebalancing trades whole shares and sells what the target drops", () => {
   assert.equal(by.C.shares, -20)
   close(by.C.currentWeight, 1)
 })
+
+test("calibrated views are sized by measured IC and win over the fixed rule", () => {
+  const pi = opt.impliedReturns(cov, [0.5, 0.5])
+  const views = {
+    A: { score: 60, coverage: 1, sources: [], calibrated: { alpha_per_vol: 0.2, evidence: 4, sources: 2 } },
+    B: { score: 90, coverage: 1, sources: [], calibrated: { alpha_per_vol: 0, evidence: 4, sources: 2 } },
+  }
+  const bl = opt.blackLitterman(pi, cov, ["A", "B"], views)
+  assert.equal(bl.method, "calibrated")
+  assert.equal(bl.used, 1)
+  assert(bl.posterior[0] > pi[0]) // A's measured edge counts even though B scores higher
+  const weaker = opt.blackLitterman(pi, cov, ["A", "B"], { ...views, A: { ...views.A, calibrated: { alpha_per_vol: 0.2, evidence: 0.5, sources: 2 } } })
+  assert(weaker.posterior[0] < bl.posterior[0]) // less evidence, smaller tilt
+  const none = opt.blackLitterman(pi, cov, ["A", "B"], { A: { ...views.A, calibrated: { alpha_per_vol: 0, evidence: 0, sources: 0 } }, B: views.B })
+  assert.deepEqual(none.posterior, pi) // measured to have no edge: no tilt at all
+})

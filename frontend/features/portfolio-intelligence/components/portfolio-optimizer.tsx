@@ -408,7 +408,14 @@ export function PortfolioOptimizer({ summary, analytics, universe, onApply }: {
             <ul className="mt-3 max-w-3xl list-disc space-y-1.5 pl-4 leading-relaxed">
               <li>Risk: covariance of daily returns over {analytics.days} trading days, annualised, with correlations shrunk {Math.round(SHRINKAGE * 100)}% toward zero so one year of data doesn&apos;t produce extreme bets.</li>
               <li>Market-implied returns: reverse optimisation from market caps, π = δΣw, with risk aversion δ = {RISK_AVERSION}, plus the {pct(analytics.risk_free)} risk-free rate.</li>
-              <li>Sparkle views ({result.viewsUsed} stocks here): each stock&apos;s average earnings-call and annual-report investment scores and Sparkle Report valuation and analyst scores, standardised against the other Nifty 50 names. One standard deviation above its peers means beating its market-implied return by {Math.round(VIEW_SCALE * 100)}% of its own volatility. Black-Litterman with τ = {TAU}; a view backed by fewer report types counts for less.</li>
+              {result.viewMethod === "calibrated" ? (
+                <li>
+                  Sparkle views, calibrated ({result.viewsUsed} stocks here): every earnings-call and annual-report score since 2024 was checked against the stock&apos;s return over the next three months, net of the Nifty 50. Each score type counts in proportion to how well it actually predicted (its information coefficient, shrunk toward zero when the evidence is thin), and a stock&apos;s expected edge is that coefficient times its volatility times how far its score sits above its peers. Black-Litterman with τ = {TAU}.{" "}
+                  <a href="/backtest" className="text-foreground underline decoration-line-strong underline-offset-2 hover:decoration-primary">See the evidence and the backtest</a>.
+                </li>
+              ) : (
+                <li>Sparkle views ({result.viewsUsed} stocks here): each stock&apos;s average earnings-call and annual-report investment scores and Sparkle Report valuation and analyst scores, standardised against the other Nifty 50 names. One standard deviation above its peers means beating its market-implied return by {Math.round(VIEW_SCALE * 100)}% of its own volatility. Black-Litterman with τ = {TAU}; a view backed by fewer report types counts for less.</li>
+              )}
               <li>Weights: long only, at most {Math.round(result.cap * 100)}% in one stock. Max Sharpe and the frontier are solved by projected gradient descent; risk parity equalises each stock&apos;s share of variance.</li>
               <li>Not included: brokerage, taxes and the price impact of trading.</li>
             </ul>

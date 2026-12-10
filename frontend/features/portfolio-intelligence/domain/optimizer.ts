@@ -29,7 +29,11 @@ export type SparkleView = {
   score: number
   coverage: number
   sources: Array<{ source: string; period: string; score: number; label?: string | null }>
+  /** From the backend's walk-forward calibration: views sized by each score type's measured IC. */
+  calibrated?: { alpha_per_vol: number; evidence: number; sources: number }
 }
+
+export type ViewMethod = "calibrated" | "fixed"
 
 export type PortfolioPoint = {
   weights: number[]
@@ -69,6 +73,7 @@ export type OptimizerResult = {
   current: PortfolioPoint | null
   frontier: PortfolioPoint[]
   viewsUsed: number
+  viewMethod: ViewMethod | null
 }
 
 // ---------- small linear algebra ----------
@@ -154,11 +159,32 @@ export function blackLitterman(
   symbols: string[],
   views: Record<string, SparkleView>,
   confidence = 1,
-) {
+): { posterior: number[]; used: number; method: ViewMethod } {
+  // Prefer measured views: each stock's expected edge is its standardised score times the
+  // IC its score types have actually shown (Grinold), with uncertainty set by that evidence.
+  const calibrated = symbols
+    .map((s, i) => ({ i, c: views[s]?.calibrated }))
+    .filter((x): x is { i: number; c: NonNullable<SparkleView["calibrated"]> } => !!x.c)
+  if (calibrated.length > 0 || Object.values(views).some((v) => v.calibrated)) {
+    const active = calibrated.filter(({ c }) => c.alpha_per_vol !== 0 && c.evidence > 0)
+    if (!active.length || confidence <= 0) return { posterior: [...pi], used: 0, method: "calibrated" }
+    return {
+      posterior: posteriorFor(
+        pi,
+        cov,
+        active.map(({ i }) => i),
+        active.map(({ i, c }) => c.alpha_per_vol * Math.sqrt(cov[i][i])),
+        active.map(({ i, c }) => (TAU * cov[i][i]) / (c.evidence * confidence)),
+      ),
+      used: active.length,
+      method: "calibrated",
+    }
+  }
+
   const scored = symbols
     .map((s, i) => ({ i, v: views[s] }))
     .filter((x): x is { i: number; v: SparkleView } => !!x.v && Number.isFinite(x.v.score) && x.v.coverage > 0)
-  if (scored.length < 2 || confidence <= 0) return { posterior: [...pi], used: 0 }
+  if (scored.length < 2 || confidence <= 0) return { posterior: [...pi], used: 0, method: "fixed" }
 
   // Standardise against every scored stock in the views payload, not only this universe,
   // so a two-stock universe still knows whether its names score well overall.
@@ -167,18 +193,19 @@ export function blackLitterman(
   const sd = Math.sqrt(all.reduce((s, v) => s + (v - mean) ** 2, 0) / all.length) || 1
 
   const idx = scored.map((x) => x.i)
-  const q = scored.map(({ i, v }) => pi[i] + ((v.score - mean) / sd) * VIEW_SCALE * Math.sqrt(cov[i][i]))
+  const alpha = scored.map(({ i, v }) => ((v.score - mean) / sd) * VIEW_SCALE * Math.sqrt(cov[i][i]))
   const omega = scored.map(({ i, v }) => (TAU * cov[i][i]) / (v.coverage * confidence))
+  return { posterior: posteriorFor(pi, cov, idx, alpha, omega), used: idx.length, method: "fixed" }
+}
 
-  // mu = pi + tau Sigma P' (tau P Sigma P' + Omega)^-1 (q - P pi), with P selecting the viewed stocks.
+/** mu = pi + tau Sigma P' (tau P Sigma P' + Omega)^-1 alpha, for absolute views q = pi + alpha on stocks idx. */
+function posteriorFor(pi: number[], cov: Matrix, idx: number[], alpha: number[], omega: number[]) {
   const k = idx.length
   const A: Matrix = Array.from({ length: k }, (_, r) =>
     Array.from({ length: k }, (_, c) => TAU * cov[idx[r]][idx[c]] + (r === c ? omega[r] : 0)),
   )
-  const gap = idx.map((i, r) => q[r] - pi[i])
-  const y = solve(A, gap)
-  const posterior = pi.map((p, i) => p + TAU * idx.reduce((s, j, r) => s + cov[i][j] * y[r], 0))
-  return { posterior, used: k }
+  const y = solve(A, alpha)
+  return pi.map((p, i) => p + TAU * idx.reduce((s, j, r) => s + cov[i][j] * y[r], 0))
 }
 
 // ---------- optimisation ----------
@@ -320,10 +347,12 @@ export function optimize(input: OptimizerInput): OptimizerResult {
 
   let expected = pi
   let viewsUsed = 0
+  let viewMethod: ViewMethod | null = null
   if (model === "blackLitterman" && input.views) {
     const bl = blackLitterman(pi, cov, symbols, input.views, input.viewConfidence ?? 1)
     expected = bl.posterior
     viewsUsed = bl.used
+    viewMethod = bl.method
   } else if (model === "historical") {
     expected = returns.map((r) => (r.reduce((s, v) => s + v, 0) / r.length) * TRADING_DAYS - riskFree)
   }
@@ -347,6 +376,7 @@ export function optimize(input: OptimizerInput): OptimizerResult {
     current: input.current ? pointFor(input.current, expected, cov, riskFree) : null,
     frontier,
     viewsUsed,
+    viewMethod,
   }
 }
 

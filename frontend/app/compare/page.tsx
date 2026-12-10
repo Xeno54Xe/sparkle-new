@@ -323,7 +323,7 @@ function CompareContent() {
         signal: fullJson.signal ?? null,
         priceData: priceJson.error ? null : priceJson,
         loading: false,
-        error: null,
+        error: fullRes.ok ? null : (fullJson.error ?? "No data for this stock"),
       }))
     } catch {
       setStocks(prev => prev.map(s => s.symbol === symbol ? { ...s, loading: false, error: "Data didn't load" } : s))

@@ -352,7 +352,7 @@ function AssistantMessage({ message: m, onRetry, canRetry }: { message: Message;
         {m.content && (
           <div className="ask-markdown text-sm leading-relaxed text-foreground">
             <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN}>
-              {m.content}
+              {tidyLinks(m.content)}
             </ReactMarkdown>
             {m.pending && <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse rounded-sm bg-primary align-text-bottom" />}
           </div>
@@ -407,6 +407,11 @@ function SourceChip({ source }: { source: Source }) {
       )}
     </span>
   )
+}
+
+/** Models sometimes write "[INFY] (/stock/INFY)" or "[INFY]( /stock/INFY )"; the first is not a link in markdown. */
+function tidyLinks(text: string): string {
+  return text.replace(/\]\s+\((?=\s*(?:\/|https?:\/\/))/g, "](").replace(/\]\(\s+/g, "](")
 }
 
 const MARKDOWN: React.ComponentProps<typeof ReactMarkdown>["components"] = {
