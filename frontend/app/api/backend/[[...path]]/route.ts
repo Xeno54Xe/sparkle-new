@@ -373,7 +373,8 @@ async function fetchFromBackend(request: NextRequest, pathname: string) {
     if (contentType) headers.set("content-type", contentType)
     // Keep the backend's CDN caching (s-maxage + stale-while-revalidate) so this
     // site's edge can answer repeat requests without calling the backend.
-    const cacheControl = response.headers.get("cache-control")
+    // Vercel rewrites the backend's Cache-Control in transit; X-Sparkle-Cache carries the original.
+    const cacheControl = response.headers.get("x-sparkle-cache") ?? response.headers.get("cache-control")
     headers.set("cache-control", response.ok && cacheControl?.includes("s-maxage") ? cacheControl : "no-store")
     headers.set("x-sparkle-data-source", "backend")
 

@@ -126,6 +126,9 @@ async def cdn_cache_headers(request: Request, call_next):
         response = Response(content=body, status_code=response.status_code,
                             headers=dict(response.headers), media_type=response.media_type)
     response.headers["Cache-Control"] = header
+    # Vercel's edge rewrites Cache-Control on the way out, so repeat it for the
+    # frontend proxy, which re-applies it to cache on its own edge.
+    response.headers["X-Sparkle-Cache"] = header
     return response
 
 

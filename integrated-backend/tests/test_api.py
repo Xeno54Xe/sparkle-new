@@ -261,7 +261,7 @@ def test_fresh_endpoint_on_real_outputs(client):
 
 def test_good_answers_are_cdn_cached(client):
     r = client.get("/market/heatmap")
-    assert "s-maxage=60" in r.headers["cache-control"]
+    assert "s-maxage=60" in r.headers["cache-control"] == r.headers["x-sparkle-cache"]
     assert "s-maxage=300" in client.get("/reports/list").headers["cache-control"]
     assert "cache-control" not in client.get("/precompute/status").headers
 
