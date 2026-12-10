@@ -9,7 +9,7 @@ if os.environ.get("VERCEL"):
     os.environ.setdefault("SPARKLE_PRECOMPUTE", "0")
     os.environ.setdefault("XDG_CACHE_HOME", "/tmp/.cache")
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -20,6 +20,9 @@ from financial_service import get_stock_info, get_financials, get_estimates
 from stocks import TICKERS as HEATMAP_TICKERS, NAMES as HEATMAP_NAMES, SECTORS as HEATMAP_SECTORS
 from stocks import STOCKS, find_stock
 import stock_news
+import portfolio_analytics
+import research
+import ask_knowledge
 from precompute import Precomputer
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -62,6 +65,80 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# ═══ CDN CACHING ═══
+# On Vercel every cold instance starts with empty in-memory caches, so a heavy
+# page (heatmap, screener, portfolio) used to be rebuilt from Yahoo on most
+# requests (8-12 s). Vercel's edge honours s-maxage, so successful GET answers
+# are cached there and refreshed in the background (stale-while-revalidate).
+# A new deployment starts with an empty edge cache, so report files that ship
+# with the deploy can be cached for longer. On a plain server these headers do
+# nothing harmful. First matching prefix wins; 0 means do not cache.
+CACHE_RULES = (
+    ("/precompute/", 0, 0),
+    ("/market/", 60, 600),
+    ("/news/stock/", 900, 3600),
+    ("/news", 300, 1800),
+    ("/portfolio/", 1800, 86400),
+    ("/research/", 6 * 3600, 86400),
+    ("/price/", 60, 300),
+    ("/history/", 60, 600),
+    ("/full/", 60, 600),
+    ("/technical/", 60, 600),
+    ("/signal/", 60, 600),
+    ("/stock-complete/", 60, 600),
+    ("/ask/snapshot/", 60, 600),
+    ("/stock-info/", 3600, 86400),
+    ("/financials/", 3600, 86400),
+    ("/estimates/", 3600, 86400),
+    ("/reports/", 300, 3600),  # "new" badges depend on today's date
+    ("/fundamental/", 3600, 86400),
+    ("/sparkle/", 3600, 86400),
+    ("/metrics/", 3600, 86400),
+    ("/all-metrics", 3600, 86400),
+    ("/companies", 3600, 86400),
+    ("/ask/", 3600, 86400),
+    ("/data/", 3600, 86400),
+)
+
+
+def cache_header(path: str) -> Optional[str]:
+    for prefix, max_age, swr in CACHE_RULES:
+        if path.startswith(prefix):
+            return f"public, max-age=0, s-maxage={max_age}, stale-while-revalidate={swr}" if max_age else None
+    return None
+
+
+@app.middleware("http")
+async def cdn_cache_headers(request: Request, call_next):
+    response = await call_next(request)
+    # Errors (4xx/5xx) are never cached, and endpoints mark a fallback answer "no-store" themselves.
+    if request.method != "GET" or response.status_code != 200 or "cache-control" in response.headers:
+        return response
+    header = cache_header(request.url.path)
+    if not header:
+        return response
+    if response.headers.get("content-type", "").startswith("application/json"):
+        # Several endpoints answer {"error": ...} with status 200; those must not be cached.
+        body = b"".join([chunk async for chunk in response.body_iterator])
+        if len(body) < 4096 and _is_error_body(body):
+            header = "no-store"
+        response = Response(content=body, status_code=response.status_code,
+                            headers=dict(response.headers), media_type=response.media_type)
+    response.headers["Cache-Control"] = header
+    # Vercel's edge rewrites Cache-Control on the way out, so repeat it for the
+    # frontend proxy, which re-applies it to cache on its own edge.
+    response.headers["X-Sparkle-Cache"] = header
+    return response
+
+
+def _is_error_body(body: bytes) -> bool:
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(data, dict) and bool(data.get("error"))
+
 
 @app.exception_handler(NoDataError)
 async def no_data_handler(_request: Request, exc: NoDataError):
@@ -387,24 +464,159 @@ precomputer.register("most_active", compute_most_active, _has("stocks"), open_ev
 precomputer.register("screener", compute_screener, _has("stocks"), open_every=300, closed_every=1800)
 
 
+def serve_job(name: str, response: Response):
+    """precomputer.serve, but a result that is not good (an error, nothing built yet) is never CDN-cached."""
+    result, age = precomputer.serve(name)
+    if not precomputer.jobs[name].is_good(result):
+        response.headers["Cache-Control"] = "no-store"
+    return result, age
+
+
+# ═══ PORTFOLIO ANALYTICS ═══
+# Real factor scores, betas, alphas, daily returns and cointegrated pairs for
+# the Portfolio page (see portfolio_analytics.py). Prices move slowly enough
+# at this horizon that refreshing every 30-60 minutes is plenty.
+
+def _fundamentals_for(symbol: str) -> dict:
+    info = get_stock_info(HEATMAP_TICKERS[symbol])
+    return (info or {}).get("metrics") or {}
+
+
+def compute_portfolio_analytics():
+    try:
+        tickers = list(HEATMAP_TICKERS.values()) + [portfolio_analytics.BENCHMARK]
+        raw = yf_download_cached(tickers, "2y", ttl=1800)
+        if raw is None or raw.empty or not isinstance(raw.columns, pd.MultiIndex):
+            return {"error": "No price history from Yahoo Finance"}
+        closes = raw["Close"].dropna(how="all")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            fundamentals = dict(zip(HEATMAP_TICKERS, pool.map(_fundamentals_for, HEATMAP_TICKERS)))
+        result = portfolio_analytics.build_analytics(closes, fundamentals, HEATMAP_TICKERS, HEATMAP_SECTORS)
+        result["timestamp"] = datetime.now().isoformat()
+        return clean_nans(result)
+    except Exception as e:
+        return {"error": str(e)}
+
+
+precomputer.register("portfolio", compute_portfolio_analytics, _has("stocks"), open_every=1800, closed_every=3600)
+
+
+@app.get("/portfolio/analytics")
+def get_portfolio_analytics(response: Response):
+    return serve_job("portfolio", response)[0]
+
+
+# Report scores that say something about future value, rather than about the
+# past price (which the market-implied returns already reflect).
+VIEW_SOURCES = (
+    ("EC", "Investment Synthesis", "Latest earnings call"),
+    ("AR", "Investment Synthesis", "Latest annual report"),
+    ("SR", "Valuation", "Sparkle Report valuation"),
+    ("SR", "Analyst views", "Sparkle Report analyst views"),
+)
+
+
+@app.get("/portfolio/views")
+def get_portfolio_views(response: Response):
+    """One Sparkle conviction score (0-100, 50 = neutral) per stock, for Black-Litterman views."""
+    views = {}
+    for symbol in HEATMAP_TICKERS:
+        scores = knowledge.scores(symbol)
+        parts = []
+        for doc_type, section, label in VIEW_SOURCES:
+            entry = ((scores.get(doc_type) or {}).get("scores") or {}).get(section)
+            if entry and isinstance(entry.get("score"), (int, float)):
+                parts.append({"source": label, "period": scores[doc_type]["period"],
+                              "score": round(float(entry["score"]), 1), "label": entry.get("label")})
+        if parts:
+            views[symbol] = {"score": round(sum(p["score"] for p in parts) / len(parts), 1),
+                             "sources": parts, "coverage": round(len(parts) / len(VIEW_SOURCES), 2)}
+    cal, _ = serve_job("calibration", response)  # no calibration yet: don't cache, so it fills in
+    calibrated = (cal or {}).get("views") or {}
+    for symbol, v in views.items():
+        if symbol in calibrated:
+            v["calibrated"] = calibrated[symbol]
+    return {"views": views, "neutral": 50, "sources": [s[2] for s in VIEW_SOURCES],
+            "calibration": {k: cal.get(k) for k in ("as_of", "horizon_days", "sources", "summary")} if cal and not cal.get("error") else None}
+
+
+# ---------- Research: do Sparkle's document scores predict returns? (see research.py) ----------
+
+def _research_inputs():
+    tickers = list(HEATMAP_TICKERS.values()) + [portfolio_analytics.BENCHMARK]
+    raw = yf_download_cached(tickers, "3y", ttl=6 * 3600)
+    if raw is None or raw.empty or not isinstance(raw.columns, pd.MultiIndex):
+        raise RuntimeError("No price history from Yahoo Finance")
+    closes = raw["Close"].dropna(how="all").rename(columns={t: s for s, t in HEATMAP_TICKERS.items()}).ffill()
+    events = research.build_events(knowledge.load().docs, knowledge.folder_to_symbol)
+    return closes, research.add_forward_returns(events, closes, portfolio_analytics.BENCHMARK)
+
+
+def compute_calibration():
+    try:
+        closes, events = _research_inputs()
+        as_of = closes.index[-1]
+        cal = research.calibrate(events, as_of)
+        return clean_nans({
+            "as_of": as_of.strftime("%Y-%m-%d"),
+            "horizon_days": research.HORIZON,
+            "summary": research.event_summary(events),
+            "sources": list(cal.values()),
+            "views": research.calibrated_views(events, cal, as_of + pd.Timedelta(days=1)),
+        })
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def compute_research():
+    try:
+        closes, events = _research_inputs()
+        analytics, _ = precomputer.serve("portfolio")
+        caps = {s: v.get("market_cap") for s, v in ((analytics or {}).get("stocks") or {}).items()}
+        bt = research.run_backtest(closes, portfolio_analytics.BENCHMARK, caps, events)
+        cal = research.calibrate(events, closes.index[-1])
+        # How the calibration looked at each rebalance: evidence accumulating over time.
+        history = []
+        for entry in bt["log"]:
+            c = research.calibrate(events, pd.Timestamp(entry["date"]))
+            history.append({"date": entry["date"], "views_used": entry["views_used"],
+                            "ic": {k: v["used_ic"] for k, v in c.items()}})
+        bt["calibration"] = {"as_of": closes.index[-1].strftime("%Y-%m-%d"), "horizon_days": research.HORIZON,
+                             "summary": research.event_summary(events), "sources": list(cal.values()),
+                             "history": history}
+        bt["timestamp"] = datetime.now().isoformat()
+        return clean_nans(bt)
+    except Exception as e:
+        return {"error": str(e)}
+
+
+precomputer.register("calibration", compute_calibration, _has("sources"), open_every=6 * 3600, closed_every=12 * 3600)
+precomputer.register("research", compute_research, _has("strategies"), open_every=6 * 3600, closed_every=12 * 3600)
+
+
+@app.get("/research/backtest")
+def get_research_backtest(response: Response):
+    return serve_job("research", response)[0]
+
+
 @app.get("/market/heatmap")
-def get_market_heatmap():
-    return precomputer.serve("heatmap")[0]
+def get_market_heatmap(response: Response):
+    return serve_job("heatmap", response)[0]
 
 
 @app.get("/market/indices")
-def get_market_indices():
-    return precomputer.serve("indices")[0]
+def get_market_indices(response: Response):
+    return serve_job("indices", response)[0]
 
 
 @app.get("/market/most-active")
-def get_most_active():
-    return precomputer.serve("most_active")[0]
+def get_most_active(response: Response):
+    return serve_job("most_active", response)[0]
 
 
 @app.get("/market/screener")
-def get_screener():
-    result, age = precomputer.serve("screener")
+def get_screener(response: Response):
+    result, age = serve_job("screener", response)
     if age is None:
         return result
     return {**result, "cached": True, "cache_age_s": int(age)}
@@ -924,8 +1136,8 @@ precomputer.register("news", compute_news, _has("articles"), open_every=300, clo
 
 
 @app.get("/news")
-def get_news():
-    return precomputer.serve("news")[0]
+def get_news(response: Response):
+    return serve_job("news", response)[0]
 
 
 # ═══ STOCK NEWS ═══
@@ -1064,3 +1276,111 @@ def get_fresh_reports():
     value = compute_fresh_reports(today)
     c.update(ts=time.time(), day=today, value=value)
     return value
+
+
+
+# ═══ ASK SPARKLE ═══
+# Compact, model-friendly views of the app's data for the Ask Sparkle
+# assistant (frontend/app/api/ask). Each answer stays small so a language
+# model can read several in one turn.
+
+knowledge = ask_knowledge.Knowledge(EARNINGS_OUTPUTS, {s["folder"]: s["symbol"] for s in STOCKS})
+
+
+@app.get("/ask/catalog")
+def ask_catalog():
+    """Which companies have which reports."""
+    return {"companies": knowledge.catalog()}
+
+
+@app.get("/ask/search")
+def ask_search(q: str, company: Optional[str] = None, doc_type: Optional[str] = None, limit: int = 6):
+    limit = max(1, min(int(limit), 10))
+    if doc_type and doc_type.upper() not in ask_knowledge.DOC_TYPES:
+        doc_type = None
+    return {"query": q, "results": knowledge.search(q[:300], company=company, doc_type=doc_type, limit=limit)}
+
+
+@app.get("/ask/report")
+def ask_report(company: str, doc_type: str = "EC", period: Optional[str] = None, sections: Optional[str] = None):
+    wanted = [x.strip() for x in sections.split(",") if x.strip()] if sections else None
+    return clean_nans(knowledge.report(company, doc_type, period, wanted))
+
+
+def _technical_summary(ticker: str) -> dict:
+    data = full_analysis(ticker)
+    ind, sig = data.get("indicators") or {}, data.get("signal") or {}
+    keep = ("price", "RSI", "MACD", "MACDSignal", "ADX", "SMA50", "SMA200", "EMA20", "stochK", "MFI")
+    return {
+        "signal": sig.get("signal"),
+        "score": sig.get("overall_score"),
+        "indicator_votes": sig.get("counts"),
+        "category_scores": sig.get("scores"),
+        "indicators": {k: (round(ind[k], 2) if isinstance(ind.get(k), (int, float)) else ind.get(k)) for k in keep if k in ind},
+        "candle": (ind.get("candle") or {}).get("latest"),
+        "crossovers": {k: v.get("status") for k, v in (ind.get("crossovers") or {}).items() if isinstance(v, dict)},
+    }
+
+
+SNAPSHOT_BUDGET_S = 12
+
+@app.get("/ask/snapshot/{symbol}")
+def ask_snapshot(symbol: str):
+    """Everything worth knowing about one listed stock in one small payload."""
+    stock = find_stock(symbol)
+    if not stock:
+        return {"error": f"{symbol} is not one of the Nifty 50 stocks SparkleAI covers."}
+    ticker = stock["yahoo"]
+
+    def safe(fn):
+        try:
+            return clean_nans(fn())
+        except Exception as e:  # one failing source must not sink the others
+            return {"error": str(e)}
+
+    def one_year():
+        r = stock_history_cached(ticker, "1y")["Close"].pct_change().dropna()
+        m = stock_history_cached(portfolio_analytics.BENCHMARK, "1y")["Close"].pct_change().dropna()
+        st = portfolio_analytics.stock_stats(r, m)
+        return {k: round(v, 4) for k, v in st.items()}
+
+    # Yahoo occasionally stalls a request for 30s or more. Give the sources a
+    # shared time budget and answer with whatever arrived; a slow source is
+    # reported as unavailable instead of holding up the whole answer.
+    pool = ThreadPoolExecutor(max_workers=4)
+    futures = {
+        "price": pool.submit(safe, lambda: _cached("price", ticker, get_stock_price, ttl=PRICE_CACHE_TTL)),
+        "info": pool.submit(safe, lambda: _cached("info", ticker, get_stock_info)),
+        "tech": pool.submit(safe, lambda: _technical_summary(ticker)),
+        "year": pool.submit(safe, one_year),
+    }
+    deadline = time.time() + SNAPSHOT_BUDGET_S
+    got = {}
+    for key, fut in futures.items():
+        try:
+            got[key] = fut.result(timeout=max(0.1, deadline - time.time()))
+        except Exception:
+            got[key] = {"error": "Data source was too slow to answer; try again shortly."}
+    pool.shutdown(wait=False)
+    price, info, tech, year = got["price"], got["info"], got["tech"], got["year"]
+
+    # Factor ranks need all 50 stocks; include them when that run is cached.
+    analytics = precomputer.jobs["portfolio"].value or {}
+    factors = ((analytics.get("stocks") or {}).get(stock["symbol"]) or {}).get("factors")
+    return clean_nans({
+        "symbol": stock["symbol"],
+        "name": stock["name"],
+        "sector": stock["sector"],
+        "price": price,
+        "fundamentals": (info or {}).get("metrics") if isinstance(info, dict) and not info.get("error") else info,
+        "industry": (info or {}).get("industry") if isinstance(info, dict) else None,
+        "fifty_two_week": {k: ((info or {}).get("price") or {}).get(k) for k in ("fifty_two_week_low", "fifty_two_week_high")}
+        if isinstance(info, dict) and not info.get("error") else None,
+        "technical": tech,
+        "one_year_vs_nifty50": {**year, "note": "ret_1y and vol annualised; beta and Jensen's alpha vs the Nifty 50 at 6.5% risk-free"}
+        if isinstance(year, dict) and not year.get("error") else year,
+        "factor_percentiles": factors,
+        "report_scores": knowledge.scores(stock["folder"]),
+        "links": {"stock_page": f"/stock/{stock['symbol']}", "intelligence": f"/stock/{stock['symbol']}/intelligence",
+                  "sparkle_report": f"/stock/{stock['symbol']}/sparkle"},
+    })

@@ -68,7 +68,7 @@ def test_news(client, calls):
 def test_precompute_status(client):
     client.get("/market/indices")
     jobs = client.get("/precompute/status").json()["jobs"]
-    assert set(jobs) == {"indices", "heatmap", "most_active", "screener", "news"}
+    assert set(jobs) == {"indices", "heatmap", "most_active", "screener", "news", "portfolio", "calibration", "research"}
     assert jobs["indices"]["ready"] is True
 
 
@@ -257,3 +257,26 @@ def test_fresh_endpoint_on_real_outputs(client):
     body = client.get("/reports/fresh").json()
     assert set(body) == {"as_of", "rules", "symbols"}
     assert all(sym in stocks.TICKERS for sym in body["symbols"])
+
+
+def test_good_answers_are_cdn_cached(client):
+    r = client.get("/market/heatmap")
+    assert "s-maxage=60" in r.headers["cache-control"] == r.headers["x-sparkle-cache"]
+    assert "s-maxage=300" in client.get("/reports/list").headers["cache-control"]
+    assert "cache-control" not in client.get("/precompute/status").headers
+
+
+def test_errors_are_not_cdn_cached(client, monkeypatch):
+    import main
+    from precompute import Job
+    assert "cache-control" not in client.get("/full/NODATA.NS").headers   # 404
+    monkeypatch.setitem(main.precomputer.jobs, "heatmap",
+                        Job("heatmap", lambda: {"error": "Yahoo down"}, main._has("stocks"), 60, 60))
+    r = client.get("/market/heatmap")
+    assert r.json().get("error") and r.headers["cache-control"] == "no-store"
+
+
+def test_error_bodies_with_status_200_are_not_cdn_cached(client):
+    r = client.get("/ask/snapshot/NOTASTOCK")
+    assert r.status_code == 200 and r.json().get("error")
+    assert r.headers["cache-control"] == "no-store"
